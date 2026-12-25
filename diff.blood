@@ -1,0 +1,168 @@
+/// Compares two API snapshots. Each rule was checked against the compiler: `rules_tests.blood` does it again.
+namespace apidiff
+
+/// A public definition: its kind, its one-line signature, and its source when members matter.
+@derive(std.Json)
+pub struct Item {
+    pub name: str
+    pub kind: str
+    pub sig: str
+    pub text: str
+}
+
+/// One difference. `breaking` means code that compiled against the old version may not any more.
+@derive(std.Json, Eq, Show)
+pub struct Change {
+    pub breaking: bool
+    pub name: str
+    pub what: str
+}
+
+priv fn note(mut out: Vec<Change>, breaking: bool, name: str, what: str) {
+    out.push(Change { breaking, name: name.clone(), what: what.clone() })
+}
+
+/// Entries of `a` that `b` lacks.
+priv fn missing(a: Vec<str>, b: Vec<str>) -> Vec<str> { [x.clone() for x in a if !b.contains(x)] }
+
+priv fn show_param(p: Param) -> str { if p.mode == "" { p.ty.clone() } else { "${p.mode} ${p.ty}" } }
+
+/// `generics` without its `?Discard` bounds, which let a caller pass linear types too.
+priv fn strict(generics: str) -> str {
+    std.text.replace(std.text.replace(generics, " + ? Discard", ""), " : ? Discard", "")
+}
+
+/// `implemented`: other packages write bodies for this signature (a trait or service operation),
+/// so a change that callers would accept still breaks them.
+priv fn diff_fn(mut out: Vec<Change>, name: str, a: FnSig, b: FnSig, implemented: bool) {
+    let looser = !implemented && a.generics != b.generics && a.generics == strict(b.generics)
+    if looser { note(mut out, false, name, "type parameters accept more types: `${b.generics}`") }
+    if a.generics != b.generics && !looser { note(mut out, true, name, "type parameters changed: `${a.generics}` -> `${b.generics}`") }
+    for i in 0..a.params.len() {
+        let n = i + 1
+        if i >= b.params.len() { note(mut out, true, name, "parameter $n removed"); continue }
+        let (was, now) = (show_param(a.params[i]), show_param(b.params[i]))
+        if was != now { note(mut out, true, name, "parameter $n changed: `$was` -> `$now`") }
+        if a.params[i].has_default && !b.params[i].has_default { note(mut out, true, name, "parameter $n lost its default") }
+    }
+    for i in a.params.len()..b.params.len() {
+        let n = i + 1
+        if b.params[i].has_default && !implemented {
+            note(mut out, false, name, "parameter $n added with a default")
+        } else {
+            note(mut out, true, name, "parameter $n added: `${show_param(b.params[i])}`")
+        }
+    }
+    if a.ret != b.ret { note(mut out, true, name, "return type changed: `${a.ret}` -> `${b.ret}`") }
+    for x in missing(b.needs, a.needs) { note(mut out, true, name, "now needs `$x`") }
+    for x in missing(a.needs, b.needs) { note(mut out, false, name, "no longer needs `$x`") }
+    for x in missing(b.fails, a.fails) { note(mut out, true, name, "can now fail with `$x`") }
+    // `?` on a call that can't fail, and a `catch` arm nothing reaches, are both errors.
+    for x in missing(a.fails, b.fails) { note(mut out, true, name, "can no longer fail with `$x`, so callers that handle it stop compiling") }
+}
+
+priv fn field_named(fs: Vec<Field>, name: str) -> Option<u64> {
+    for i in 0..fs.len() { if fs[i].name == name { return .Some(i) } }
+    .None
+}
+
+/// `open`: other packages can build the old value field by field.
+priv fn diff_fields(mut out: Vec<Change>, name: str, a: Vec<Field>, b: Vec<Field>, open: bool) {
+    for f in a {
+        if f.hidden { continue }
+        let .Some(at) = field_named(b, f.name) else { note(mut out, true, name, "field `${f.name}` removed"); continue }
+        if b[at].hidden { note(mut out, true, name, "field `${f.name}` is now private"); continue }
+        if f.ty != b[at].ty { note(mut out, true, name, "field `${f.name}` changed: `${f.ty}` -> `${b[at].ty}`") }
+        if open && f.has_default && !b[at].has_default { note(mut out, true, name, "field `${f.name}` lost its default") }
+    }
+    for f in b {
+        if field_named(a, f.name) is .Some { continue }
+        if f.hidden {
+            if open { note(mut out, true, name, "private field `${f.name}` added, so other packages can no longer build this type") }
+        } else if f.has_default || !open {
+            note(mut out, false, name, "field `${f.name}` added")
+        } else {
+            note(mut out, true, name, "field `${f.name}` added without a default")
+        }
+    }
+}
+
+priv fn diff_type(mut out: Vec<Change>, name: str, a: TypeDecl, b: TypeDecl) {
+    if a.head != b.head { note(mut out, true, name, "declaration changed: `${a.head}` -> `${b.head}`") }
+    if a.copies && !b.copies { note(mut out, true, name, "no longer `Copy`") }
+    if !a.copies && b.copies { note(mut out, false, name, "is now `Copy`") }
+    let open = for f in a.fields { if f.hidden { break false } } else { true }
+    diff_fields(mut out, name, a.fields, b.fields, open)
+    for v in a.variants {
+        let found: Option<u64> = .None
+        for i in 0..b.variants.len() { if b.variants[i].name == v.name { found = .Some(i) } }
+        let .Some(at) = found else { note(mut out, true, name, "variant `${v.name}` removed"); continue }
+        let path = "$name.${v.name}"
+        if v.tuple != b.variants[at].tuple { note(mut out, true, path, "payload changed: `${v.tuple}` -> `${b.variants[at].tuple}`") }
+        let grew = v.fields.len() == 1 && b.variants[at].fields.len() > 1
+        if grew && field_named(b.variants[at].fields, v.fields[0].name) is .Some {
+            note(mut out, true, path, "has more than one field now, so `.${v.name}(x)` stops compiling")
+        }
+        diff_fields(mut out, path, v.fields, b.variants[at].fields, true)
+    }
+    for v in b.variants {
+        let known = for w in a.variants { if w.name == v.name { break true } } else { false }
+        if !known { note(mut out, true, name, "variant `${v.name}` added, so a `match` without `_` stops compiling") }
+    }
+}
+
+priv fn diff_ops(mut out: Vec<Change>, name: str, a: Vec<FnSig>, b: Vec<FnSig>) {
+    for f in a {
+        let found: Option<u64> = .None
+        for i in 0..b.len() { if b[i].name == f.name { found = .Some(i) } }
+        let .Some(at) = found else { note(mut out, true, name, "operation `${f.name}` removed"); continue }
+        diff_fn(mut out, "$name.${f.name}", f, b[at], true)
+        if f.has_body && !b[at].has_body { note(mut out, true, "$name.${f.name}", "lost its default body") }
+    }
+    for g in b {
+        let known = for f in a { if f.name == g.name { break true } } else { false }
+        if known { continue }
+        note(mut out, !g.has_body, name, if g.has_body { "operation `${g.name}` added with a default body" } else { "operation `${g.name}` added without a default body" })
+    }
+}
+
+priv fn diff_item(mut out: Vec<Change>, a: Item, b: Item) {
+    if a.kind != b.kind { note(mut out, true, a.name, "was a ${a.kind}, is now a ${b.kind}"); return }
+    if a.kind == "fn" {
+        diff_fn(mut out, a.name, parse_fn(a.sig), parse_fn(b.sig), false)
+    } else if a.kind == "struct" || a.kind == "enum" {
+        diff_type(mut out, a.name, parse_type(a.text), parse_type(b.text))
+    } else if a.kind == "trait" || a.kind == "service" {
+        if a.sig != b.sig { note(mut out, true, a.name, "declaration changed: `${a.sig}` -> `${b.sig}`") }
+        diff_ops(mut out, a.name, parse_ops(a.text), parse_ops(b.text))
+    } else {
+        let (ta, tb) = (tokens(a.sig), tokens(b.sig))
+        let (was, now) = (spell(ta, 0, ta.len()), spell(tb, 0, tb.len()))
+        if was != now { note(mut out, true, a.name, "changed: `$was` -> `$now`") }
+    }
+}
+
+/// An item's identity: an `impl` is known by what it says, everything else by its name.
+priv fn key(it: Item) -> str { if it.kind == "impl" { it.sig.clone() } else { it.name.clone() } }
+
+/// Every difference from `old` to `new`, breaking ones first, then by name.
+pub fn diff(old: Vec<Item>, new: Vec<Item>) -> Vec<Change> {
+    let out: Vec<Change> = []
+    let now: Map<str, u64> = Map.new()
+    for i in 0..new.len() { now.insert(key(new[i]), i) }
+    let was: Set<str> = Set.new()
+    for it in old {
+        let k = key(it)
+        let _ = was.insert(k.clone())
+        match now.lookup(k) {
+            .Some(i) => diff_item(mut out, it, new[i]),
+            .None => note(mut out, true, k, if it.kind == "impl" { "removed" } else { "${it.kind} removed" }),
+        }
+    }
+    for it in new {
+        let k = key(it)
+        if !was.contains(k) { note(mut out, false, k, if it.kind == "impl" { "added" } else { "${it.kind} added" }) }
+    }
+    out.sort_by { a, b => if a.breaking != b.breaking { if a.breaking { .Less } else { .Greater } } else { std.Ord.cmp(a.name, b.name) } }
+    out
+}

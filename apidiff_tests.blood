@@ -1,0 +1,30 @@
+namespace apidiff
+
+priv fn said(old: Vec<Item>, new: Vec<Item>) -> Vec<str> { [c.what.clone() for c in diff(old, new)] }
+priv fn item(kind: str, sig: str, text: str) -> Vec<Item> { [Item { name: "p.x", kind: kind.clone(), sig: sig.clone(), text: text.clone() }] }
+
+test "layout, comments and parameter names are not changes" {
+    let a = item("fn", "pub fn x(a: Map<str, u64>, mut b: str) -> u64", "")
+    let b = item("fn", "pub fn x(\n    first: Map<str, u64>,\n    mut second: str,\n) -> u64", "")
+    assert said(a, b) == []
+    let c = item("struct", "pub struct x", "namespace p;\npub struct x { pub a: u64, b: str = \"},\" }")
+    let d = item("struct", "pub struct x", "namespace p;\n/// Doc { with a brace.\n@derive(Eq)\npub struct x {\n    /// one, two\n    pub a: u64 // c, d\n    @std.Json(name: \"b,\") b: str = \"other\"\n}")
+    assert said(c, d) == []
+}
+
+test "function types and rows split where they should" {
+    let f = parse_fn("pub fn x<T: Eq, U>(move f: |T, u64| -> U, g: fn(u64) -> T = h) -> Option<(T, U)> needs { B, A } fails E")
+    assert f.generics == "< T : Eq , U >"
+    assert f.params.len() == 2
+    assert f.params[0].mode == "move" && f.params[0].ty == "| T , u64 | -> U" && !f.params[0].has_default
+    assert f.params[1].has_default
+    assert f.needs == ["A", "B"] && f.fails == ["E"]
+}
+
+test "breaking changes come first" {
+    let old = item("fn", "pub fn x(a: u64)", "")
+    let new = item("fn", "pub fn x(a: str)", "")
+    new.push(Item { name: "p.a", kind: "fn", sig: "pub fn a()", text: "" })
+    let out = render(diff(old, new))
+    assert out == "BREAKING  p.x: parameter 1 changed: `u64` -> `str`\nok        p.a: fn added\n\n1 breaking, 1 compatible\n"
+}

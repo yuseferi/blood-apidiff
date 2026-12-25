@@ -1,0 +1,128 @@
+/// Reads a package's public API with the `blood` on `PATH`.
+namespace apidiff
+
+/// Why an API could not be read, in words for the person running the tool.
+pub struct Failed { pub why: str }
+
+@derive(std.Json)
+priv struct MapRow { name: str, file: str, kind: str, sig: str }
+@derive(std.Json)
+priv struct MapReply { sigs: Vec<MapRow> }
+@derive(std.Json)
+priv struct ShowRow { name: str, text: str }
+@derive(std.Json)
+priv struct ShowReply { items: Vec<ShowRow> }
+
+@derive(std.Json)
+priv struct Refusal { diagnostics: Vec<str> }
+
+/// What a failed child said: `blood --json` puts its errors in a `diagnostics` list on stdout.
+priv fn complaint(o: std.sys.Output) -> str {
+    let r = std.json.decode<Refusal>(o.stdout) ?? Refusal { diagnostics: [] }
+    if r.diagnostics.len() > 0 { return std.text.join(r.diagnostics, "\n") }
+    if o.stderr.trim().len() > 0 { o.stderr.trim().clone() } else { o.stdout.trim().clone() }
+}
+
+@derive(std.Json, Copy)
+priv struct Count { count: Option<u64> }
+
+/// The rows of a `blood show` reply. Asked for one name, it answers with the row alone.
+priv fn show_rows(text: str) -> Vec<ShowRow> fails { std.json.Bad } {
+    if std.json.decode<Count>(text)?.count is .Some { return std.json.decode<ShowReply>(text)?.items }
+    [std.json.decode<ShowRow>(text)?]
+}
+
+/// Definitions passed to one `blood show`, which keeps argv well under every platform's limit.
+priv const SHOW_BATCH: u64 = 200
+
+/// Runs `program` in `dir` and returns its stdout, or fails with what it said.
+priv fn run(program: str, args: [str], dir: str) -> str needs { std.sys.Env, std.sys.Process } fails { Failed } {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    std.sys.in_dir(mut cmd, dir)
+    // Both versions are read by the same compiler, whatever toolchain each one pins.
+    if std.sys.Env.var("BLOOD_TOOLCHAIN") is .None {
+        let env: Vec<str> = ["$k=$v" for (k, v) in std.sys.Env.vars()]
+        env.push("BLOOD_TOOLCHAIN=local")
+        cmd.env = .Some(env)
+    }
+    try {
+        std.sys.Process.run(cmd)?.stdout
+    } catch {
+        std.sys.IoError { kind, .. } => fail Failed { why: "could not run `$program`: $kind" },
+        std.sys.Nonzero { output } => fail Failed { why: "`$program` failed in $dir:\n${complaint(output)}" },
+    }
+}
+
+/// The folder that holds `workspace.blood` at or above `dir`, or `dir` itself. `blood map` always
+/// covers the whole workspace and names files from its root.
+priv fn root_of(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let at = dir.clone()
+    while true {
+        if std.sys.Fs.exists("$at/workspace.blood")? { return at }
+        let up = std.path.parent(at) ?? "/"
+        if up == at || up.len() == 0 { break }
+        at = up
+    }
+    dir.clone()
+}
+
+/// Whether a row under `prefix` can be used by another package: tests can't.
+priv fn exported(row: MapRow, prefix: str) -> bool {
+    row.file.starts_with(prefix) && !row.file.ends_with("_tests.blood")
+}
+
+priv fn has_members(kind: str) -> bool {
+    kind == "struct" || kind == "enum" || kind == "trait" || kind == "service"
+}
+
+/// The public definitions of the package in `dir`.
+pub fn snapshot(dir: str) -> Vec<Item> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Failed, std.sys.IoError } {
+    let real = std.sys.Fs.resolve(dir)?
+    let root = root_of(real)?
+    let prefix = if root == real { "" } else { "${std.path.relative(root, real)}/" }
+    let text = run("blood", ["--json", "map", "--sig", "--limit", "1000000", "."], root)?
+    let reply = try { std.json.decode<MapReply>(text)? } catch { _ => fail Failed { why: "could not read `blood map` output for $dir" } }
+    let items: Vec<Item> = []
+    let names: Vec<str> = []
+    for row in reply.sigs {
+        if !exported(row, prefix) { continue }
+        if has_members(row.kind) { names.push(row.name.clone()) }
+        items.push(Item { name: row.name.clone(), kind: row.kind.clone(), sig: row.sig.clone(), text: "" })
+    }
+    let texts: Map<str, str> = Map.new()
+    let at: u64 = 0
+    while at < names.len() {
+        let end = std.num.min(at + SHOW_BATCH, names.len())
+        let args: Vec<str> = ["--json", "show"]
+        for i in at..end { args.push(names[i].clone()) }
+        let shown = run("blood", args, root)?
+        let rows = try { show_rows(shown)? } catch { _ => fail Failed { why: "could not read `blood show` output for $dir" } }
+        for it in rows { texts.insert(it.name.clone(), it.text.clone()) }
+        at = end
+    }
+    for i in 0..items.len() {
+        if !has_members(items[i].kind) { continue }
+        match texts.lookup(items[i].name) {
+            .Some(t) => { items[i].text = t.clone() },
+            .None => fail Failed { why: "`blood show` returned no source for ${items[i].name}" },
+        }
+    }
+    items
+}
+
+/// Unpacks git revision `rev` of the repository holding `dir` into `into`, and returns the folder
+/// that `dir` had in it. The repository itself is only read.
+pub fn unpack(rev: str, dir: str, into: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Failed, std.sys.IoError } {
+    let sha = run("git", ["rev-parse", "--verify", "--end-of-options", "$rev^{commit}"], dir)?.trim().clone()
+    let top = run("git", ["rev-parse", "--show-toplevel"], dir)?.trim().clone()
+    let sub = run("git", ["rev-parse", "--show-prefix"], dir)?.trim().clone()
+    let tar = "$into/src.tar"
+    let _ = run("git", ["archive", "--format=tar", "-o", tar.clone(), sha], top)?
+    let tree = "$into/src"
+    std.sys.Fs.create_dir(tree)?
+    let _ = run("tar", ["-xf", tar, "-C", tree.clone()], into)?
+    let found = "$tree/$sub"
+    if !std.sys.Fs.exists("$found/package.blood")? { fail Failed { why: "no package.blood at `$rev`" } }
+    found
+}

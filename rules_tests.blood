@@ -1,0 +1,99 @@
+/// Checks every rule against the compiler: each case is a library before and after a change, and
+/// a user of it. The user must compile against `old`, and must stop compiling against `new`
+/// exactly when `diff` calls the change breaking.
+namespace apidiff
+
+priv struct Case { what: str, old: str, new: str, user: str }
+
+priv fn case(what: str, old: str, new: str, user: str) -> Case {
+    Case { what: what.clone(), old: old.clone(), new: new.clone(), user: user.clone() }
+}
+
+priv fn cases() -> Vec<Case> {
+    [
+        case("fn removed", "pub fn f() -> u64 { 1 }", "", "pub fn u() -> u64 { lib.f() }"),
+        case("fn added", "", "pub fn f() -> u64 { 1 }", "pub fn u() -> u64 { 1 }"),
+        case("parameter renamed", "pub fn f(a: u64) -> u64 { a }", "pub fn f(b: u64) -> u64 { b }", "pub fn u() -> u64 { lib.f(1) }"),
+        case("parameter added", "pub fn f() -> u64 { 1 }", "pub fn f(a: u64) -> u64 { a }", "pub fn u() -> u64 { lib.f() }"),
+        case("parameter added with a default", "pub fn f(a: u64) -> u64 { a }", "pub fn f(a: u64, b: u64 = 2) -> u64 { a + b }", "pub fn u() -> u64 { lib.f(1) }"),
+        case("parameter type changed", "pub fn f(a: u64) -> u64 { a }", "pub fn f(a: str) -> u64 { a.len() }", "pub fn u() -> u64 { lib.f(1) }"),
+        case("return type changed", "pub fn f() -> u64 { 1 }", "pub fn f() -> str { \"\" }", "pub fn u() -> u64 { lib.f() }"),
+        case("failure added", "pub struct X {}\npub fn f() -> u64 { 1 }", "pub struct X {}\npub fn f() -> u64 fails { X } { fail X {} }", "pub fn u() -> u64 { lib.f() }"),
+        case("failure removed", "pub struct X {}\npub fn f() -> u64 fails { X } { fail X {} }", "pub struct X {}\npub fn f() -> u64 { 1 }", "pub fn u() -> u64 { lib.f() ?? 1 }"),
+        case("need added", "pub service S { fn s() -> u64 }\npub fn f() -> u64 { 1 }", "pub service S { fn s() -> u64 }\npub fn f() -> u64 needs { S } { S.s() }", "pub fn u() -> u64 { lib.f() }"),
+        case("need removed", "pub service S { fn s() -> u64 }\npub fn f() -> u64 needs { S } { S.s() }", "pub service S { fn s() -> u64 }\npub fn f() -> u64 { 1 }", "pub fn u() -> u64 needs { lib.S } { lib.f() }"),
+        case("field added", "pub struct P { pub a: u64 }", "pub struct P { pub a: u64, pub b: u64 }", "pub fn u() -> lib.P { lib.P { a: 1 } }"),
+        case("field added with a default", "pub struct P { pub a: u64 }", "pub struct P { pub a: u64, pub b: u64 = 2 }", "pub fn u() -> lib.P { lib.P { a: 1 } }"),
+        case("private field added", "pub struct P { pub a: u64 }", "pub struct P { pub a: u64, priv b: u64 = 2 }", "pub fn u() -> lib.P { lib.P { a: 1 } }"),
+        case("field added to a sealed struct", "pub struct P { pub a: u64, priv z: u64 }", "pub struct P { pub a: u64, priv z: u64, pub b: u64 }", "pub fn u(p: lib.P) -> u64 { p.a }"),
+        case("field removed", "pub struct P { pub a: u64, pub b: u64 }", "pub struct P { pub a: u64 }", "pub fn u(p: lib.P) -> u64 { p.b }"),
+        case("field made private", "pub struct P { pub a: u64 }", "pub struct P { priv a: u64 }", "pub fn u(p: lib.P) -> u64 { p.a }"),
+        case("fields reordered", "pub struct P { pub a: u64, pub b: str }", "pub struct P { pub b: str, pub a: u64 }", "pub fn u() -> lib.P { lib.P { a: 1, b: \"\" } }"),
+        case("Copy removed", "@derive(Copy)\npub struct P { pub a: u64 }", "pub struct P { pub a: u64 }", "fn g(move p: lib.P) -> u64 { p.a }\npub fn u(p: lib.P) -> u64 { g(p) + g(p) }"),
+        case("variant added", "pub enum E { A }", "pub enum E { A, B }", "pub fn u(e: lib.E) -> u64 { match e { .A => 1 } }"),
+        case("variant removed", "pub enum E { A, B }", "pub enum E { A }", "pub fn u() -> lib.E { .B }"),
+        case("variant field added with a default", "pub enum E { A { x: u64, y: u64 } }", "pub enum E { A { x: u64, y: u64, z: u64 = 1 } }", "pub fn u() -> lib.E { lib.E.A { x: 1, y: 2 } }"),
+        case("second variant field added", "pub enum E { A { x: u64 } }", "pub enum E { A { x: u64, y: u64 = 1 } }", "pub fn u() -> lib.E { lib.E.A(1) }"),
+        case("trait method added", "pub trait T { fn a(x: Self) -> u64 }", "pub trait T { fn a(x: Self) -> u64; fn b(x: Self) -> u64 }", "pub struct Q {}\nimpl lib.T for Q { fn a(x: Self) -> u64 { 1 } }"),
+        case("trait method added with a body", "pub trait T { fn a(x: Self) -> u64 }", "pub trait T { fn a(x: Self) -> u64; fn b(x: Self) -> u64 { 2 } }", "pub struct Q {}\nimpl lib.T for Q { fn a(x: Self) -> u64 { 1 } }"),
+        case("service operation added", "pub service S { fn a() -> u64 }", "pub service S { fn a() -> u64; fn b() -> u64 }", "pub layer L: lib.S { fn a() -> u64 { 1 } }"),
+        case("service operation added with a body", "pub service S { fn a() -> u64 }", "pub service S { fn a() -> u64; fn b() -> u64 { 2 } }", "pub layer L: lib.S { fn a() -> u64 { 1 } }"),
+        case("trait method gained a defaulted parameter", "pub trait T { fn a(x: Self) -> u64 }", "pub trait T { fn a(x: Self, y: u64 = 1) -> u64 }", "pub struct Q {}\nimpl lib.T for Q { fn a(x: Self) -> u64 { 1 } }"),
+        case("bound loosened with ?Discard", "pub trait T { fn a(x: Self) -> u64 }\npub fn f<A: T>(x: A) -> u64 { T.a(x) }", "pub trait T { fn a(x: Self) -> u64 }\npub fn f<A: T + ?Discard>(x: A) -> u64 { T.a(x) }", "pub struct Q {}\nimpl lib.T for Q { fn a(x: Self) -> u64 { 1 } }\npub fn u() -> u64 { lib.f(Q {}) }"),
+        case("bound added", "pub trait T { fn a(x: Self) -> u64 }\npub fn f<A>(x: A) -> u64 { 1 }", "pub trait T { fn a(x: Self) -> u64 }\npub fn f<A: T>(x: A) -> u64 { T.a(x) }", "pub struct Q {}\npub fn u() -> u64 { lib.f(Q {}) }"),
+        case("impl removed", "pub trait T { fn a(x: Self) -> u64 }\npub struct P {}\nimpl T for P { fn a(x: Self) -> u64 { 1 } }", "pub trait T { fn a(x: Self) -> u64 }\npub struct P {}", "pub fn u(p: lib.P) -> u64 { lib.T.a(p) }"),
+        case("const type changed", "pub const C: u64 = 1", "pub const C: u32 = 1", "pub fn u() -> u64 { lib.C }"),
+        case("private fn removed", "priv fn g() {}\npub fn f() -> u64 { 1 }", "pub fn f() -> u64 { 1 }", "pub fn u() -> u64 { lib.f() }"),
+    ]
+}
+
+/// The API of the library as it is now, with no user in the way: `blood map` needs every package
+/// in the workspace to load.
+priv fn api(root: str) -> Vec<Item> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Failed, std.sys.IoError } {
+    std.sys.Fs.write("$root/app/app.blood", std.bytes.of_str("namespace app\n"))?
+    snapshot("$root/lib")?
+}
+
+/// Whether `blood check` accepts `user` against a library whose source is `lib`.
+priv fn compiles(root: str, lib: str, user: str) -> bool needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    std.sys.Fs.write("$root/lib/lib.blood", std.bytes.of_str("namespace lib\n\n$lib\n"))?
+    std.sys.Fs.write("$root/app/app.blood", std.bytes.of_str("namespace app\n\n$user\n"))?
+    let cmd = std.sys.command("blood")
+    std.sys.arg(mut cmd, "check")
+    std.sys.arg(mut cmd, "app")
+    std.sys.in_dir(mut cmd, root)
+    std.sys.Process.run_status(cmd)?.status is .Code { code: 0 }
+}
+
+priv fn disagreements() -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Failed, std.sys.IoError } {
+    let tmp = std.r#test.TempDir.with_prefix("apidiff-rules")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let root = tmp.path().clone()
+    std.sys.Fs.make_dir_all("$root/lib")?
+    std.sys.Fs.make_dir_all("$root/app")?
+    std.sys.Fs.write("$root/workspace.blood", std.bytes.of_str("Workspace { members: [\"app\", \"lib\"] }\n"))?
+    std.sys.Fs.write("$root/lib/package.blood", std.bytes.of_str("Package { name: \"lib\" }\n"))?
+    std.sys.Fs.write("$root/app/package.blood", std.bytes.of_str("Package { name: \"app\", deps: [Dep { name: \"lib\" }] }\n"))?
+    let wrong: Vec<str> = []
+    for c in cases() {
+        if !compiles(root, c.old, c.user)? { wrong.push("${c.what}: the user does not compile against the old library"); continue }
+        let old = api(root)?
+        let still = compiles(root, c.new, c.user)?
+        let changes = diff(old, api(root)?)
+        let breaking = for d in changes { if d.breaking { break true } } else { false }
+        if breaking == still { wrong.push("${c.what}: compiler accepts=$still, rules say breaking=$breaking\n${render(changes)}") }
+    }
+    wrong
+}
+
+@timeout(ms: 600000)
+test "each rule agrees with the compiler" {
+    provide { std.sys.Host } {
+        let wrong: Vec<str> = try { disagreements()? } catch {
+            Failed { why } => [why.clone()],
+            std.sys.IoError { kind, path } => ["$path: $kind"],
+        }
+        for w in wrong { std.sys.Stdio.eprintln(w) }
+        assert wrong.len() == 0
+    }
+}

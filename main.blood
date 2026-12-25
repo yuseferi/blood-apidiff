@@ -1,0 +1,66 @@
+/// `blood-apidiff`: what changed in a Blood package's public API, and what of it breaks users.
+namespace apidiff
+
+/// Compare a package's public API between two versions. Exits 1 when a change is breaking.
+@derive(cli.Command)
+pub struct Args {
+    @cli.Command(help: "Print the changes as JSON")
+    json: bool,
+    @cli.Command(help: "Package folder that git revisions refer to", default: ".")
+    package: str,
+    @cli.Command(positional: true, help: "OLD [NEW]: each a package folder or a git revision; NEW defaults to --package")
+    versions: Vec<str>,
+}
+
+@derive(std.Json)
+priv struct Report { breaking: u64, additions: u64, changes: Vec<Change> }
+
+/// The changes as text: one line each, then a count.
+pub fn render(changes: Vec<Change>) -> str {
+    let out = ""
+    let breaking: u64 = 0
+    for c in changes {
+        if c.breaking { breaking += 1 }
+        out.push("${if c.breaking { "BREAKING" } else { "ok      " }}  ${c.name}: ${c.what}\n")
+    }
+    if changes.len() == 0 { return "No public API changes.\n" }
+    out.push("\n$breaking breaking, ${changes.len() - breaking} compatible\n")
+    out
+}
+
+/// The API at `at`: a folder with a `package.blood`, or else a git revision of `package`.
+priv fn read(at: str, package: str, scratch: str) -> Vec<Item> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Failed, std.sys.IoError } {
+    if std.sys.Fs.exists("$at/package.blood")? { return snapshot(at)? }
+    std.sys.Fs.create_dir(scratch)?
+    snapshot(unpack(at, package, scratch)?)?
+}
+
+priv fn compare(a: Args) -> Vec<Change> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Failed, std.sys.IoError } {
+    if a.versions.len() == 0 || a.versions.len() > 2 { fail Failed { why: "expected OLD [NEW]; see --help" } }
+    let tmp = std.r#test.TempDir.with_prefix("blood-apidiff")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let old = read(a.versions[0], a.package, "${tmp.path()}/old")?
+    let new = read(if a.versions.len() == 2 { a.versions[1].clone() } else { a.package.clone() }, a.package, "${tmp.path()}/new")?
+    diff(old, new)
+}
+
+/// Exits 0 when compatible, 1 when something breaks, 2 when the comparison could not be made.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    try {
+        let a = cli.parse_versioned<Args>("blood-apidiff", "0.1.0", std.os.args())?
+        let changes = compare(a)?
+        let breaking: u64 = 0
+        for c in changes { if c.breaking { breaking += 1 } }
+        if a.json {
+            let additions = changes.len() - breaking
+            std.sys.Stdio.write_out("${std.json.encode(Report { breaking, additions, changes })}\n")?
+        } else {
+            std.sys.Stdio.write_out(render(changes))?
+        }
+        if breaking > 0 { 1 } else { 0 }
+    } catch {
+        Failed { why } => { std.sys.Stdio.eprintln("blood-apidiff: $why"); 2 },
+        std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("blood-apidiff: $path: $kind"); 2 },
+        u => cli.report(u),
+    }
+}
